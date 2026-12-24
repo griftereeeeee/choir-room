@@ -20,6 +20,13 @@ footer{display:flex;justify-content:center;align-items:center;gap:8px;font-size:
 #directList button[aria-pressed=true]{background:#6550cf;color:white}
 #directInfo{font-size:14px;color:#5b4ab0;margin:9px 0}#directName{font-weight:600}
 @media(max-width:360px){#route{gap:2px}#route button{padding:4px 2px}}
+/* The two scores have different paper sizes. Reserve one stable slot per song. */
+#page::before{content:"";display:block;padding-top:var(--paper-height,66.2%)}
+#page .staff{position:absolute;inset:0;display:flex;align-items:center}
+#page .staff img{width:100%;height:auto}
+#page.waiting .staff{pointer-events:none;opacity:.3}
+#sheetWait{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;gap:10px;font-size:14px;color:#4e4f65;background:#ffffff70}
+#page #retryScore{position:static;height:auto;background:#6550cf;color:#fff;padding:7px 13px}
 </style></head>
 <body>
 <header><div class="wrap nav"><div class="brand"><span class="logo"><svg width="28" height="28" viewBox="0 0 28 28" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M4 12v5M9 7v14M14 3v22M19 8v12M24 11v5"/></svg></span>声部练习室</div><nav class="tabs" aria-label="曲目"><button class="sel" data-song="0">同花顺</button><button data-song="1">弯弯的月亮</button></nav><div class="tools"><button id="sheetBtn" class="sheetButton"><span data-i="book"></span><span id="sheetLabel">跟谱练习</span></button><button id="help" title="使用说明" aria-label="使用说明"><span data-i="help"></span></button></div></div></header>
@@ -36,7 +43,7 @@ footer{display:flex;justify-content:center;align-items:center;gap:8px;font-size:
 <div class="vol"><div class="speed"><select id="rate" aria-label="播放速度"><option value=".6">0.6×</option><option value=".75">0.75×</option><option value=".85">0.85×</option><option value="1" selected>1.0×</option><option value="1.1">1.1×</option><option value="1.25">1.25×</option></select><span data-i="down"></span></div><button id="sound" aria-label="总静音"></button><input type="range" min="0" max="100" value="85" id="master" aria-label="总音量"></div>
 </div></section>
 <div id="route"><audio playsinline webkit-playsinline preload="none" id="nativeOut" hidden></audio><span id="outputStatus"></span><button id="changeOutput"></button><button id="listenDirect">听不到声音？</button></div>
-<section id="sheet"  class="sheet" hidden><div class="title"><h2>原谱跟随<span id="pg"></span></h2><div class="flex"><button id="prevPg">上一行</button><button id="nextPg">下一行</button><button id="closeSheet">收起</button></div></div><div id="page"></div></section>
+<section id="sheet"  class="sheet" hidden><div class="title"><h2>原谱跟随<span id="pg"></span></h2><div class="flex"><button id="prevPg">上一行</button><button id="nextPg">下一行</button><button id="closeSheet">收起</button></div></div><div id="page"><div id="sheetWait" role="status" hidden><span id="sheetMsg"></span><button id="retryScore" hidden>重试</button></div></div></section>
 <section class="box"><div class="title"><h2><span data-i="mix"></span>声部调音台</h2><button id="reset"><span data-i="reset"></span>恢复默认</button></div><div id="tracks"></div></section>
 <footer><span data-i="head"></span>合唱元音采样 · 建议佩戴耳机练习</footer>
 </main>
@@ -275,7 +282,7 @@ function seek(t){
  if(loop&&(paused<loop.a||paused>=loop.b))setLoop(null);
  if(desired)launch();paint()
 }
-function setLoop(l){loop=l;$('loop').classList.toggle('on',!!l);$('loopTxt').textContent=l?l.first+'–'+l.last+' 循环':'区间循环'}
+function setLoop(l){loop=l;$('loop').classList.toggle('on',!!l);$('loopTxt').textContent=l?l.first+'–'+l.last+' 循环':'区间循环';if(line>=0){clearTimeout(preloadTimer);preloadTimer=setTimeout(updateNeighbors,0)}}
 function stretch(){
  self.onmessage=({data:{x,rate,sr}})=>{
  let n=Math.ceil(x.length/rate),y=new Float32Array(n),hop=Math.round(sr*.038),cross=Math.round(sr*.021),radius=Math.round(sr*.011);
@@ -498,16 +505,145 @@ function waveform(t){
  }
  g.fillStyle='#fff';g.fillRect(clamp(x-1,0,w-2),0,2,h)
 }
+/* Prepare the next systems before playback reaches them. Keep the live
+   image in place until the replacement and all its hit targets are ready. */
+const scoreWindow=new Map();
+let displayed=null,wanted=null,preloadTimer=0,turnDelay=0;
+const pageEl=$('page'),waitEl=$('sheetWait');
+const rowFor=(n,score=data)=>{
+ let i=0;while(i+1<score.sheets.length&&score.sheets[i+1][0]<=n)i++;
+ return i
+};
+function newRow(i){
+ const score=data,[start,num,X,file]=score.sheets[i];
+ const frame=document.createElement('div'),img=new Image();
+ frame.className='staff';frame.dataset.file=file;img.alt='第 '+num+' 页，第 '+start+' 小节起';
+ frame.append(img);
+ const buttons=X.slice(0,-1).map((x,k)=>{
+  const b=document.createElement('button');
+  b.style.left=x+'%';b.style.width=(X[k+1]-x)+'%';b.title='第 '+(start+k)+' 小节';b.setAttribute('aria-label',b.title);
+  b.onclick=()=>{if(score===data&&wanted===displayed)seek(score.times[start+k-1])};frame.append(b);return b
+ });
+ return {file,score,i,num,start,frame,img,buttons,ready:false,loading:false,failed:false,tries:0}
+}
+function loadRow(row,priority){
+ if(row.ready||row.failed)return;
+ const img=row.img;
+ if(priority==='high'||!row.loading)img.fetchPriority=priority;
+ if(row.loading)return;
+ row.loading=true;row.tries++;img.decoding='async';
+ const live=()=>scoreWindow.get(row.file)===row;
+ const done=()=>{
+  if(!live())return;
+  row.ready=true;row.loading=false;
+  if(row===wanted)showRow(row)
+ };
+ const fail=()=>{
+  if(!live())return;
+  row.loading=false;
+  if(row.tries<2){
+   setTimeout(()=>{if(live())loadRow(row,row===wanted?'high':'low')},400)
+  }else{
+   row.failed=true;
+   if(row===wanted)pendingRow(row)
+  }
+ };
+ img.onerror=fail;
+ img.onload=async()=>{
+  if(!live())return;
+  try{if(img.decode)await img.decode()}catch(e){if(!img.naturalWidth){fail();return}}
+  done()
+ };
+ img.src=media[row.file]||row.file+(row.tries>1?'?reload=1':'')
+}
+function getRow(i,priority){
+ const key=data.sheets[i][3];
+ let row=scoreWindow.get(key);
+ if(!row){row=newRow(i);scoreWindow.set(key,row)}
+ if(priority)loadRow(row,priority);
+ return row
+}
+function clearRow(row){
+ scoreWindow.delete(row.file);row.img.onload=row.img.onerror=null;
+ if(row.loading)row.img.removeAttribute('src')
+}
+function clearScore(){
+ clearTimeout(preloadTimer);clearTimeout(turnDelay);
+ for(const r of scoreWindow.values())clearRow(r);
+ if(displayed)displayed.frame.remove();
+ displayed=wanted=null;line=-1;
+ pageEl.classList.remove('waiting');waitEl.hidden=true;
+ pageEl.style.setProperty('--paper-height',song?'69%':'66.2%')
+}
+function updateNeighbors(){
+ if($('sheet').hidden||line<0)return;
+ const n=data.sheets.length,first=loop?rowFor(loop.first):0,last=loop?rowFor(loop.last):n-1;
+ const order=[line,line<last?line+1:first,line+2,line+3,line-1];
+ if(loop)order.push(first);
+ const keep=new Set(order.filter(k=>k>=0&&k<n));
+ for(const row of scoreWindow.values()){
+  if(!keep.has(row.i)&&row!==displayed)clearRow(row)
+ }
+ for(const i of keep){
+  if(i===line)continue;
+  getRow(i,i===order[1]?'auto':'low')
+ }
+}
+function highlight(row){
+ const b=row.buttons[bar-row.start];
+ if(row.active===b)return;
+ if(row.active){row.active.classList.remove('here');row.active.removeAttribute('aria-current')}
+ if(b){b.classList.add('here');b.setAttribute('aria-current','true')}
+ row.active=b
+}
+function showRow(row){
+ if(row!==wanted||row.score!==data||$('sheet').hidden)return;
+ highlight(row);
+ if(displayed!==row){
+  if(displayed)displayed.frame.replaceWith(row.frame);else pageEl.prepend(row.frame);
+  displayed=row;
+  $('pg').textContent='第 '+row.num+' 页'
+ }
+ waitEl.hidden=true;pageEl.classList.remove('waiting');pageEl.setAttribute('aria-busy','false')
+}
+function pendingRow(row){
+ if(row!==wanted||$('sheet').hidden)return;
+ pageEl.classList.add('waiting');pageEl.setAttribute('aria-busy',String(!row.failed));
+ waitEl.hidden=false;$('sheetMsg').textContent=row.failed?'谱面加载失败':'正在加载第 '+row.num+' 页…';
+ $('retryScore').hidden=!row.failed;
+}
+$('retryScore').onclick=()=>{
+ if(!wanted||!wanted.failed)return;
+ wanted.failed=false;wanted.tries=0;pendingRow(wanted);loadRow(wanted,'high')
+};
 function pageDisplay(){
  if($('sheet').hidden)return;
- const i=lastIdx(data.sheets,a=>a[0]<=bar),[start,num,X,file]=data.sheets[i];
- if(line!==i){
- line=i;$('pg').textContent='第 '+num+' 页';$('prevPg').disabled=i===0;$('nextPg').disabled=i===data.sheets.length-1;
- let p=$('page');p.replaceChildren();let img=new Image();img.alt='第 '+num+' 页，第 '+start+' 小节起';img.src=media[file]||file;p.append(img);
- X.slice(0,-1).forEach((x,k)=>{let b=document.createElement('button');b.style.left=x+'%';b.style.width=(X[k+1]-x)+'%';b.title='第 '+(start+k)+' 小节';b.setAttribute('aria-label',b.title);b.onclick=()=>seek(data.times[start+k-1]);p.append(b)})
- }
- all('#page button').forEach((b,k)=>b.classList.toggle('here',bar===start+k))
+ const i=rowFor(bar);
+ if(line!==i||!wanted){
+  line=i;clearTimeout(preloadTimer);clearTimeout(turnDelay);
+  $('prevPg').disabled=i===0;$('nextPg').disabled=i===data.sheets.length-1;
+  const row=wanted=getRow(i);
+  if(row.ready)showRow(row);
+  else{
+   pendingRow(row);
+   const start=()=>{if(row===wanted)loadRow(row,'high')};
+   if(scrubbing&&!row.loading)turnDelay=setTimeout(start,75);else start()
+  }
+  // Never queue downloads for each intermediate position of a drag.
+  preloadTimer=setTimeout(updateNeighbors,scrubbing?180:45)
+ }else if(displayed===wanted)highlight(displayed);
+ else if(wanted.ready)showRow(wanted);
+ else pendingRow(wanted)
 }
+let scrubbing=false;
+$('seek').addEventListener('pointerdown',()=>{scrubbing=true});
+function finishDrag(){
+ if(!scrubbing)return;scrubbing=false;
+ if(!$('sheet').hidden&&wanted){clearTimeout(turnDelay);loadRow(wanted,'high');updateNeighbors()}
+}
+window.addEventListener('pointerup',finishDrag);window.addEventListener('pointercancel',finishDrag);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden){paint();pageDisplay()}});
+
 function paint(){
  const t=time();lastT=t;
  $('now').textContent=format(t);$('seek').value=t;waveform(t);
@@ -522,11 +658,15 @@ function paint(){
 function tick(){
  if(systemMode&&playing&&loop&&time()>=loop.b){out.currentTime=loop.a;paint()}
  if(playing&&time()>=data.length){halt();paused=0;desired=false;icon();paint()}
- if(playing&&Math.abs(time()-lastT)>.033)paint();
+ if(playing){
+  const t=time();
+  // Refresh on the first frame crossing a bar, even between waveform draws.
+  if(t>=data.times[bar]&&bar<data.tempo.length||t<data.times[bar-1]||Math.abs(t-lastT)>.033)paint()
+ }
  requestAnimationFrame(tick)
 }
 function songSelect(i){
- halt();cancel();dropAudio();desired=false;song=i;data=songs[i];line=-1;paused=0;raw=bank=loading=null;rate=1;$('rate').value=1;setLoop(null);
+ halt();cancel();dropAudio();desired=false;song=i;data=songs[i];clearScore();paused=0;raw=bank=loading=null;rate=1;$('rate').value=1;setLoop(null);
  all('[data-song]').forEach((el,j)=>{el.classList.toggle('sel',j===song);el.setAttribute('aria-pressed',j===song)});
  document.querySelector('.hero').classList.toggle('moon',!!song);
  $('songTitle').textContent=song?'弯弯的月亮':'同花顺';$('parts').textContent=song?'混声四部 + 打击乐':'五声部无伴奏';
@@ -535,7 +675,7 @@ function songSelect(i){
  art(song);mixer();icon();paint();pageDisplay()
 }
 all('[data-song]').forEach((el,i)=>el.onclick=()=>{if(i!==song)songSelect(i)});
-$('sheetBtn').onclick=()=>{let show=$('sheet').hidden;$('sheet').hidden=!show;$('sheetBtn').classList.toggle('active',show);$('sheetLabel').textContent=show?'收起原谱':'跟谱练习';pageDisplay()};
+$('sheetBtn').onclick=()=>{let show=$('sheet').hidden;$('sheet').hidden=!show;$('sheetBtn').classList.toggle('active',show);$('sheetLabel').textContent=show?'收起原谱':'跟谱练习';if(show){pageDisplay();updateNeighbors()}else clearScore()};
 $('closeSheet').onclick=$('sheetBtn').onclick;
 $('prevPg').onclick=()=>seek(data.times[data.sheets[line-1][0]-1]);$('nextPg').onclick=()=>seek(data.times[data.sheets[line+1][0]-1]);
 function modal(title,html){
